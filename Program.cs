@@ -1,344 +1,276 @@
 ﻿using System;
 using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading.Tasks;
+using MANTRA;
 using System.Drawing;
 using System.Drawing.Imaging;
-using MANTRA;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace FingerApp
 {
-    internal class Program
+    class Program
     {
-        private static MFS100 mfs100;
-        private static string datapath = "FingerData";
-        private static int quality = 60;
-        private static int timeout = 20000;
+        private static MFS100 mfs100 = new MFS100("");
         private static bool isInitialized = false;
-        private static bool isDeviceAttached = false;
+        private static FingerData lastFingerData;
+        private static string savePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            "Fingerprints"
+        );
+
+        // Quality threshold settings
+        private static int requiredQuality = 60;
+        private static int requiredNFIQ = 2;
+        private static bool captureEnabled = false;
+        private static List<FingerData> qualityDataBuffer = new List<FingerData>();
 
         static void Main(string[] args)
         {
-            // Create data directory
-            if (!Directory.Exists(datapath))
-            {
-                Directory.CreateDirectory(datapath);
-            }
+            if (!Directory.Exists(savePath))
+                Directory.CreateDirectory(savePath);
 
-            mfs100 = new MFS100(""); // Empty key as in the working code
-
-            // Set up event handlers for device attachment/detachment
-            mfs100.OnMFS100Attached += OnMFS100Attached;
-            mfs100.OnMFS100Detached += OnMFS100Detached;
-            mfs100.OnCaptureCompleted += OnCaptureCompleted;
             mfs100.OnPreview += OnPreview;
+            mfs100.OnCaptureCompleted += OnCaptureCompleted;
 
-            Console.WriteLine("=== MFS100 Fingerprint Scanner ===");
-            Console.WriteLine("Waiting for device...");
+            Console.WriteLine("MFS100 IPC SERVER STARTED...");
+            Console.WriteLine("Listening on Named Pipe: MFS100Pipe");
+
             Console.WriteLine();
 
-            // Try initial detection
-            CheckDeviceStatus();
+            Task.Run(() => ServerLoop());
 
-            bool running = true;
-            while (running)
+            Console.WriteLine("Press ENTER to exit.");
+            Console.ReadLine();
+        }
+
+        static async Task ServerLoop()
+        {
+            while (true)
             {
-                Console.WriteLine("Commands:");
-                Console.WriteLine("  'i' - Initialize device");
-                if (isInitialized)
+                using (var server = new NamedPipeServerStream(
+                    "MFS100Pipe",
+                    PipeDirection.InOut,
+                    1,
+                    PipeTransmissionMode.Message))
                 {
-                    Console.WriteLine("  'a' - Start capture");
-                    Console.WriteLine("  's' - Stop capture");
-                    Console.WriteLine("  'u' - Uninitialize");
+                    await server.WaitForConnectionAsync();
+                    Console.WriteLine("Client connected.");
+
+
+                    using (var reader = new StreamReader(server))
+                    using (var writer = new StreamWriter(server) { AutoFlush = true })
+                    {
+                        string command = await reader.ReadLineAsync();
+                        string response = HandleCommand(command);
+                        await writer.WriteLineAsync(response);
+                    }
                 }
-                Console.WriteLine("  'c' - Check device status");
-                Console.WriteLine("  'q' - Quit");
-                Console.Write("Enter command: ");
+            }
+        }
 
-                var key = Console.ReadKey(true);
-                Console.WriteLine();
-
-                switch (key.KeyChar)
+        static string HandleCommand(string cmd)
+        {
+            try
+            {
+                switch (cmd)
                 {
-                    case 'i':
-                    case 'I':
-                        InitializeDevice();
-                        break;
+                    case "INIT":
+                        int ret = mfs100.Init();
+                        if (ret == 0)
+                        {
+                            isInitialized = true;
+                            return "OK";
+                        }
+                        return "ERROR:" + mfs100.GetErrorMsg(ret);
 
-                    case 'a':
-                    case 'A':
-                        if (isInitialized)
-                            StartCapture();
+                    case "UNINIT":
+                        mfs100.Uninit();
+                        isInitialized = false;
+                        captureEnabled = false;
+                        qualityDataBuffer.Clear();
+                        return "OK";
+
+                    case "START":
+                        if (!isInitialized)
+                            return "ERROR: Not initialized";
+
+                        ret = mfs100.StartCapture(60, 15000, true);
+                        captureEnabled = true;
+                        return ret == 0 ? "OK" : "ERROR:" + mfs100.GetErrorMsg(ret);
+
+                    case "STOP":
+                        ret = mfs100.StopCapture();
+                        captureEnabled = false;
+                        qualityDataBuffer.Clear();
+                        return ret == 0 ? "OK" : "ERROR:" + mfs100.GetErrorMsg(ret);
+
+                    case "GET_PREVIEW":
+                        if (lastFingerData == null || lastFingerData.FingerImage == null)
+                            return "ERROR: No preview";
+
+                        // Return preview with quality info
+                        return ConvertPreviewWithQualityInfo(lastFingerData);
+
+                    case "GET_CAPTURE":
+                        if (lastFingerData == null)
+                            return "ERROR: No capture";
+
+                        // Check quality before saving
+                        if (lastFingerData.Quality >= requiredQuality &&
+                            lastFingerData.Nfiq >= 0 && lastFingerData.Nfiq <= requiredNFIQ)
+                        {
+                            return SaveCapturedFiles(lastFingerData);
+                        }
                         else
-                            Console.WriteLine("Device not initialized. Please initialize first.");
-                        break;
+                        {
+                            return $"ERROR: Quality check failed (Quality: {lastFingerData.Quality}, NFIQ: {lastFingerData.Nfiq})";
+                        }
 
-                    case 's':
-                    case 'S':
-                        if (isInitialized)
-                            StopCapture();
-                        else
-                            Console.WriteLine("Device not initialized. Please initialize first.");
-                        break;
+                    case "GET_STATUS":
+                        return GetDeviceStatus();
 
-                    case 'u':
-                    case 'U':
-                        if (isInitialized)
-                            Uninitialize();
-                        else
-                            Console.WriteLine("Device not initialized.");
-                        break;
+                    case "GET_QUALITY_THRESHOLD":
+                        return $"{requiredQuality}|{requiredNFIQ}";
 
-                    case 'c':
-                    case 'C':
-                        CheckDeviceStatus();
-                        break;
+                    case "SET_QUALITY_THRESHOLD":
+                        // Expecting format: "SET_QUALITY_THRESHOLD|71|2"
+                        var parts = cmd.Split('|');
+                        if (parts.Length == 3)
+                        {
+                            if (int.TryParse(parts[1], out int quality) &&
+                                int.TryParse(parts[2], out int nfiq))
+                            {
+                                requiredQuality = quality;
+                                requiredNFIQ = nfiq;
+                                return "OK";
+                            }
+                        }
+                        return "ERROR: Invalid format";
 
-                    case 'q':
-                    case 'Q':
-                        running = false;
-                        break;
+                    case "CAPTURE_WHEN_READY":
+                        // This command will wait for a good quality capture
+                        captureEnabled = true;
+                        qualityDataBuffer.Clear();
+                        return "WAITING_FOR_QUALITY";
+
+                    case "GET_BEST_CAPTURE":
+                        if (qualityDataBuffer.Any())
+                        {
+                            var bestCapture = qualityDataBuffer
+                                .OrderByDescending(d => d.Quality)
+                                .ThenBy(d => d.Nfiq)
+                                .FirstOrDefault();
+
+                            if (bestCapture != null &&
+                                bestCapture.Quality >= requiredQuality &&
+                                bestCapture.Nfiq >= 0 && bestCapture.Nfiq <= requiredNFIQ)
+                            {
+                                return SaveCapturedFiles(bestCapture);
+                            }
+                        }
+                        return "ERROR: No quality capture available";
 
                     default:
-                        Console.WriteLine("Invalid command.");
-                        break;
-                }
-
-                Console.WriteLine();
-            }
-
-            // Cleanup
-            if (isInitialized)
-            {
-                mfs100.Uninit();
-                Console.WriteLine("Device uninitialized.");
-            }
-            Console.WriteLine("Application exited.");
-        }
-
-        // Event handler for device attachment
-        private static void OnMFS100Attached()
-        {
-            isDeviceAttached = true;
-            Console.WriteLine("🎯 Device plugged in!");
-
-            // Auto-initialize when device is plugged in
-            if (!isInitialized)
-            {
-                Console.WriteLine("Attempting to auto-initialize device...");
-                InitializeDevice();
-            }
-        }
-
-        // Event handler for device detachment
-        private static void OnMFS100Detached()
-        {
-            isDeviceAttached = false;
-            Console.WriteLine("⚠️ Device unplugged!");
-
-            // Auto-uninitialize when device is unplugged
-            if (isInitialized)
-            {
-                Console.WriteLine("Auto-uninitializing device...");
-                isInitialized = false;
-                // Note: We don't call Uninit() here because device is already gone
-            }
-        }
-
-        static void CheckDeviceStatus()
-        {
-            try
-            {
-                // Try to get device info to check if device is present
-                if (isDeviceAttached)
-                {
-                    Console.WriteLine("✅ Device is connected and ready.");
-                }
-                else
-                {
-                    Console.WriteLine("❌ No device detected. Please plug in the MFS100 scanner.");
+                        return "ERROR: Unknown command";
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error checking device status: {ex.Message}");
+                return "ERROR:" + ex.Message;
             }
         }
 
-        static void InitializeDevice()
+        static void OnPreview(FingerData data)
         {
-            if (isInitialized)
-            {
-                Console.WriteLine("Device is already initialized.");
-                return;
-            }
+            lastFingerData = data;
 
-            if (!isDeviceAttached)
+            // Store quality data if capture is enabled
+            if (captureEnabled && data != null)
             {
-                Console.WriteLine("No device detected. Please plug in the MFS100 scanner first.");
-                return;
-            }
+                qualityDataBuffer.Add(data);
 
-            try
-            {
-                Console.WriteLine("Initializing device...");
-                int ret = mfs100.Init();
-                if (ret != 0)
+                // Keep only recent data (last 10 samples)
+                if (qualityDataBuffer.Count > 10)
+                    qualityDataBuffer.RemoveAt(0);
+
+                // Auto-capture if quality is good
+                if (data.Quality >= requiredQuality &&
+                    data.Nfiq >= 0 && data.Nfiq <= requiredNFIQ)
                 {
-                    Console.WriteLine("Init error: " + mfs100.GetErrorMsg(ret));
-                    isInitialized = false;
+                    // You could trigger auto-save here if needed
+                    Console.WriteLine($"Good quality detected! Quality: {data.Quality}, NFIQ: {data.Nfiq}");
                 }
-                else
-                {
-                    DeviceInfo deviceInfo = mfs100.GetDeviceInfo();
-                    Console.WriteLine("✅ Device initialized successfully!");
-                    Console.WriteLine("Device Info:");
-                    Console.WriteLine("  Make: " + deviceInfo.Make);
-                    Console.WriteLine("  Serial: " + deviceInfo.SerialNo);
-                    Console.WriteLine("  Model: " + deviceInfo.Model);
-                    isInitialized = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine("Error during initialization: " + ex.Message);
-                isInitialized = false;
             }
         }
 
-        static void StartCapture()
-        {
-            if (!isInitialized)
-            {
-                Console.WriteLine("Device not initialized. Please initialize first.");
-                return;
-            }
-
-            if (!isDeviceAttached)
-            {
-                Console.WriteLine("Device not connected. Please plug in the scanner.");
-                return;
-            }
-
-            try
-            {
-                Console.WriteLine("Starting capture... Please place your finger on the scanner.");
-                int ret = mfs100.StartCapture(quality, timeout, true);
-                if (ret != 0)
-                {
-                    Console.WriteLine("Start capture error: " + mfs100.GetErrorMsg(ret));
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine("Error starting capture: " + ex.Message);
-            }
-        }
-
-        static void StopCapture()
-        {
-            if (!isInitialized)
-            {
-                Console.WriteLine("Device not initialized. Please initialize first.");
-                return;
-            }
-
-            if (!isDeviceAttached)
-            {
-                Console.WriteLine("Device not connected.");
-                return;
-            }
-
-            try
-            {
-                Console.WriteLine("Stopping capture...");
-                int ret = mfs100.StopCapture();
-                if (ret == 0)
-                {
-                    Console.WriteLine("Capture stopped successfully.");
-                }
-                else
-                {
-                    Console.WriteLine("Stop capture error: " + mfs100.GetErrorMsg(ret));
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine("Error stopping capture: " + ex.Message);
-            }
-        }
-
-        static void Uninitialize()
-        {
-            if (!isInitialized)
-            {
-                Console.WriteLine("Device not initialized.");
-                return;
-            }
-
-            try
-            {
-                Console.WriteLine("Uninitializing device...");
-                int ret = mfs100.Uninit();
-                if (ret == 0)
-                {
-                    Console.WriteLine("Device uninitialized successfully.");
-                    isInitialized = false;
-                }
-                else
-                {
-                    Console.WriteLine("Uninit error: " + mfs100.GetErrorMsg(ret));
-                    isInitialized = false;
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine("Error during uninit: " + ex.Message);
-                isInitialized = false;
-            }
-        }
-
-        // Event handler for capture completion
-        private static void OnCaptureCompleted(bool status, int errorCode, string errorMsg, FingerData fingerprintData)
+        static void OnCaptureCompleted(bool status, int err, string msg, FingerData data)
         {
             if (status)
             {
-                Console.WriteLine("✅ Fingerprint captured successfully!");
-                Console.WriteLine($"  Quality: {fingerprintData.Quality}, Nfiq: {fingerprintData.Nfiq}");
-
-                try
-                {
-                    string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-
-                    // Save all fingerprint data
-                    File.WriteAllBytes(Path.Combine(datapath, $"ISOTemplate_{timestamp}.iso"), fingerprintData.ISOTemplate);
-                    File.WriteAllBytes(Path.Combine(datapath, $"ISOImage_{timestamp}.iso"), fingerprintData.ISOImage);
-                    File.WriteAllBytes(Path.Combine(datapath, $"AnsiTemplate_{timestamp}.ansi"), fingerprintData.ANSITemplate);
-                    File.WriteAllBytes(Path.Combine(datapath, $"RawData_{timestamp}.raw"), fingerprintData.RawData);
-                    File.WriteAllBytes(Path.Combine(datapath, $"WSQImage_{timestamp}.wsq"), fingerprintData.WSQImage);
-
-                    // Save BMP image
-                    fingerprintData.FingerImage.Save(Path.Combine(datapath, $"FingerImage_{timestamp}.bmp"), ImageFormat.Bmp);
-
-                    Console.WriteLine($"✅ Fingerprint data saved to: {Path.GetFullPath(datapath)}");
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine("Error saving fingerprint data: " + ex.Message);
-                }
+                lastFingerData = data;
+                Console.WriteLine($"Capture completed. Quality: {data.Quality}, NFIQ: {data.Nfiq}");
             }
-            else
-            {
-                Console.WriteLine($"❌ Capture failed: {errorCode} - {errorMsg}");
-            }
-
-            Console.WriteLine("Ready for next command...");
         }
 
-        // Event handler for preview (live feedback)
-        private static void OnPreview(FingerData fingerprintData)
+        static string ConvertPreviewWithQualityInfo(FingerData data)
         {
-            if (fingerprintData != null)
+            using (var ms = new MemoryStream())
             {
-                Console.WriteLine($"👁️ Preview - Quality: {fingerprintData.Quality}");
+                data.FingerImage.Save(ms, ImageFormat.Bmp);
+                string base64Image = Convert.ToBase64String(ms.ToArray());
+
+                // Return image + quality info
+                return $"{base64Image}|{data.Quality}|{data.Nfiq}";
+            }
+        }
+
+        static string SaveCapturedFiles(FingerData data)
+        {
+            string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+
+            string isoPath = Path.Combine(savePath, "ISO_" + ts + ".iso");
+            string ansiPath = Path.Combine(savePath, "ANSI_" + ts + ".ansi");
+            string wsqPath = Path.Combine(savePath, "WSQ_" + ts + ".wsq");
+            string imgPath = Path.Combine(savePath, "IMG_" + ts + ".bmp");
+            string qualityInfoPath = Path.Combine(savePath, "QUALITY_" + ts + ".txt");
+
+            File.WriteAllBytes(isoPath, data.ISOTemplate);
+            File.WriteAllBytes(ansiPath, data.ANSITemplate);
+            File.WriteAllBytes(wsqPath, data.WSQImage);
+
+            using (var bmp = data.FingerImage)
+            {
+                bmp.Save(imgPath, ImageFormat.Bmp);
+            }
+
+            // Save quality info
+            File.WriteAllText(qualityInfoPath,
+                $"Quality: {data.Quality}\nNFIQ: {data.Nfiq}\nDateTime: {DateTime.Now}\n");
+
+            return $"{isoPath}|{ansiPath}|{wsqPath}|{imgPath}|Quality:{data.Quality}|NFIQ:{data.Nfiq}";
+        }
+
+        static string GetDeviceStatus()
+        {
+            try
+            {
+                if (!isInitialized)
+                    return "NOT_INITIALIZED";
+
+                // Check device serial number as a way to verify connection
+                string serial = mfs100.GetDeviceInfo().SerialNo;
+                if (!string.IsNullOrEmpty(serial))
+                {
+                    return $"CONNECTED|{serial}";
+                }
+                return "ERROR: Device not responding";
+            }
+            catch (Exception ex)
+            {
+                return $"ERROR:{ex.Message}";
             }
         }
     }
