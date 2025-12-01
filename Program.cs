@@ -258,15 +258,34 @@ namespace FingerApp
             try
             {
                 if (!isInitialized)
-                    return "NOT_INITIALIZED";
-
-                // Check device serial number as a way to verify connection
-                string serial = mfs100.GetDeviceInfo().SerialNo;
-                if (!string.IsNullOrEmpty(serial))
                 {
-                    return $"CONNECTED|{serial}";
+                    // Try to get basic device info even if not initialized
+                    try
+                    {
+                        var deviceInfo = mfs100.GetDeviceInfo();
+                        if (deviceInfo != null && !string.IsNullOrEmpty(deviceInfo.SerialNo))
+                        {
+                            return $"NOT_INITIALIZED|Serial:{deviceInfo.SerialNo}|Model:{deviceInfo.Model}";
+                        }
+                    }
+                    catch
+                    {
+                        // If we can't get device info, it's probably not connected
+                    }
+                    return "NOT_INITIALIZED";
                 }
-                return "ERROR: Device not responding";
+
+                // Get detailed device info when initialized
+                var info = mfs100.GetDeviceInfo();
+                if (info != null)
+                {
+                    return $"CONNECTED|" + $"Model:{info.Model}|";
+                          
+                }
+                else
+                {
+                    return "ERROR: Unable to get device information";
+                }
             }
             catch (Exception ex)
             {
