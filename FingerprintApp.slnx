@@ -1,3 +1,9 @@
 <Solution>
-  <Project Path="FingerprintApp.csproj" Id="8313c5f0-85a5-40a7-8453-da5f9acb9548" />
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="FingerprintApp.csproj" Id="8313c5f0-85a5-40a7-8453-da5f9acb9548">
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
 </Solution>
