@@ -21,6 +21,14 @@ namespace FingerApp
             "Fingerprints"
         );
 
+        // Matching database
+        private static Dictionary<string, byte[]> fingerprintDatabase = new Dictionary<string, byte[]>();
+        private static string databasePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            "Fingerprints",
+            "Database"
+        );
+
         // Quality threshold settings
         private static int requiredQuality = 60;
         private static int requiredNFIQ = 2;
@@ -32,13 +40,18 @@ namespace FingerApp
             if (!Directory.Exists(savePath))
                 Directory.CreateDirectory(savePath);
 
+            if (!Directory.Exists(databasePath))
+                Directory.CreateDirectory(databasePath);
+
             mfs100.OnPreview += OnPreview;
             mfs100.OnCaptureCompleted += OnCaptureCompleted;
 
+            // Load existing fingerprint database
+            LoadFingerprintDatabase();
+
             Console.WriteLine("MFS100 IPC SERVER STARTED...");
             Console.WriteLine("Listening on Named Pipe: MFS100Pipe");
-
-            Console.WriteLine();
+            Console.WriteLine($"Loaded {fingerprintDatabase.Count} fingerprints from database");
 
             Task.Run(() => ServerLoop());
 
@@ -50,23 +63,42 @@ namespace FingerApp
         {
             while (true)
             {
-                using (var server = new NamedPipeServerStream(
-                    "MFS100Pipe",
-                    PipeDirection.InOut,
-                    1,
-                    PipeTransmissionMode.Message))
+                NamedPipeServerStream server = null;
+                try
                 {
-                    await server.WaitForConnectionAsync();
-                    Console.WriteLine("Client connected.");
-
-
-                    using (var reader = new StreamReader(server))
-                    using (var writer = new StreamWriter(server) { AutoFlush = true })
+                    using (server = new NamedPipeServerStream(
+                   "MFS100Pipe",
+                   PipeDirection.InOut,
+                   1,
+                   PipeTransmissionMode.Message))
                     {
-                        string command = await reader.ReadLineAsync();
-                        string response = HandleCommand(command);
-                        await writer.WriteLineAsync(response);
+                        await server.WaitForConnectionAsync();
+                        Console.WriteLine("Client connected.");
+
+                        using (var reader = new StreamReader(server))
+                        using (var writer = new StreamWriter(server) { AutoFlush = true })
+                        {
+                            string command = await reader.ReadLineAsync();
+                            string response = HandleCommand(command);
+                            await writer.WriteLineAsync(response);
+                        }
                     }
+                }
+                catch (TimeoutException)
+                {
+                    Console.WriteLine("Connection timeout.");
+                }
+                catch (IOException ex)
+                {
+                    Console.WriteLine($"IO Error: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Pipe error: {ex.Message}");
+                }
+                finally
+                {
+                    server?.Dispose();
                 }
             }
         }
@@ -75,7 +107,10 @@ namespace FingerApp
         {
             try
             {
-                switch (cmd)
+                var parts = cmd.Split('|');
+                string command = parts[0];
+
+                switch (command)
                 {
                     case "INIT":
                         int ret = mfs100.Init();
@@ -137,7 +172,6 @@ namespace FingerApp
 
                     case "SET_QUALITY_THRESHOLD":
                         // Expecting format: "SET_QUALITY_THRESHOLD|71|2"
-                        var parts = cmd.Split('|');
                         if (parts.Length == 3)
                         {
                             if (int.TryParse(parts[1], out int quality) &&
@@ -150,28 +184,58 @@ namespace FingerApp
                         }
                         return "ERROR: Invalid format";
 
-                    case "CAPTURE_WHEN_READY":
-                        // This command will wait for a good quality capture
-                        captureEnabled = true;
-                        qualityDataBuffer.Clear();
-                        return "WAITING_FOR_QUALITY";
+                    // New Matching Commands
+                    case "ENROLL":
+                        if (parts.Length < 2)
+                            return "ERROR: Missing user ID";
 
-                    case "GET_BEST_CAPTURE":
-                        if (qualityDataBuffer.Any())
-                        {
-                            var bestCapture = qualityDataBuffer
-                                .OrderByDescending(d => d.Quality)
-                                .ThenBy(d => d.Nfiq)
-                                .FirstOrDefault();
+                        if (lastFingerData == null)
+                            return "ERROR: No fingerprint captured";
 
-                            if (bestCapture != null &&
-                                bestCapture.Quality >= requiredQuality &&
-                                bestCapture.Nfiq >= 0 && bestCapture.Nfiq <= requiredNFIQ)
-                            {
-                                return SaveCapturedFiles(bestCapture);
-                            }
-                        }
-                        return "ERROR: No quality capture available";
+                        if (lastFingerData.Quality < requiredQuality ||
+                            lastFingerData.Nfiq > requiredNFIQ)
+                            return $"ERROR: Quality too low (Q:{lastFingerData.Quality}, NFIQ:{lastFingerData.Nfiq})";
+
+                        return EnrollFingerprint(parts[1], lastFingerData);
+
+                    case "VERIFY":
+                        if (parts.Length < 2)
+                            return "ERROR: Missing user ID";
+
+                        if (lastFingerData == null)
+                            return "ERROR: No fingerprint captured";
+
+                        return VerifyFingerprint(parts[1], lastFingerData);
+
+                    case "IDENTIFY":
+                        if (lastFingerData == null)
+                            return "ERROR: No fingerprint captured";
+
+                        return IdentifyFingerprint(lastFingerData);
+
+                    case "LIST_USERS":
+                        return ListEnrolledUsers();
+
+                    case "DELETE_USER":
+                        if (parts.Length < 2)
+                            return "ERROR: Missing user ID";
+
+                        return DeleteUser(parts[1]);
+
+                    case "GET_DATABASE_INFO":
+                        return $"Total Users: {fingerprintDatabase.Count}";
+
+                    case "MATCH_TEMPLATES":
+                        if (parts.Length < 3)
+                            return "ERROR: Need two templates to match";
+
+                        return MatchTemplates(parts[1], parts[2]);
+
+                    case "GET_LAST_TEMPLATE":
+                        if (lastFingerData == null)
+                            return "ERROR: No template available";
+
+                        return Convert.ToBase64String(lastFingerData.ISOTemplate);
 
                     default:
                         return "ERROR: Unknown command";
@@ -182,6 +246,238 @@ namespace FingerApp
                 return "ERROR:" + ex.Message;
             }
         }
+
+        #region Fingerprint Matching Functions
+        static string EnrollFingerprint(string userId, FingerData fingerData)
+        {
+            try
+            {
+                if (fingerprintDatabase.ContainsKey(userId))
+                    return "ERROR: User already enrolled";
+
+                // Save fingerprint template to database
+                fingerprintDatabase[userId] = fingerData.ISOTemplate;
+
+                // Save to file for persistence
+                string templatePath = Path.Combine(databasePath, $"{userId}.iso");
+                File.WriteAllBytes(templatePath, fingerData.ISOTemplate);
+
+                // Also save ANSI template
+                string ansiPath = Path.Combine(databasePath, $"{userId}_ansi.iso");
+                File.WriteAllBytes(ansiPath, fingerData.ANSITemplate);
+
+                // Save user info
+                string infoPath = Path.Combine(databasePath, $"{userId}.info");
+                File.WriteAllText(infoPath,
+                    $"UserID: {userId}\n" +
+                    $"Enrollment Date: {DateTime.Now}\n" +
+                    $"Quality: {fingerData.Quality}\n" +
+                    $"NFIQ: {fingerData.Nfiq}\n" +
+                    $"Template Size: {fingerData.ISOTemplate.Length} bytes");
+
+                Console.WriteLine($"Enrolled user: {userId}");
+                return $"OK: User {userId} enrolled successfully";
+            }
+            catch (Exception ex)
+            {
+                return $"ERROR: {ex.Message}";
+            }
+        }
+
+        static string VerifyFingerprint(string userId, FingerData fingerData)
+        {
+            try
+            {
+                if (!fingerprintDatabase.ContainsKey(userId))
+                    return "ERROR: User not found";
+
+                byte[] storedTemplate = fingerprintDatabase[userId];
+                byte[] currentTemplate = fingerData.ISOTemplate;
+
+                int score = 0;
+
+                // Correct call to MatchISO(probe, gallery, ref score)
+                int result = mfs100.MatchISO(currentTemplate, storedTemplate, ref score);
+
+                if (result != 0)
+                    return $"ERROR: Matching failed. Code: {result}";
+
+                // Recommended threshold from MANTRA/MFS100 ISO matching
+                int threshold = 140;
+
+                if (score >= threshold)
+                    return $"MATCH: Score {score} - User verified";
+                else
+                    return $"NO_MATCH: Score {score} - Verification failed";
+            }
+            catch (Exception ex)
+            {
+                return $"ERROR: {ex.Message}";
+            }
+        }
+
+
+     
+        static string IdentifyFingerprint(FingerData fingerData)
+        {
+            try
+            {
+                if (fingerprintDatabase.Count == 0)
+                    return "ERROR: Database is empty";
+
+                byte[] currentTemplate = fingerData.ISOTemplate;
+
+                string bestMatchUser = "NO_MATCH";
+                int bestScore = 0;
+
+                // Recommended threshold from MFS100 ISO Matching
+                int threshold = 140;
+
+                foreach (var entry in fingerprintDatabase)
+                {
+                    byte[] storedTemplate = entry.Value;
+                    int score = 0;
+
+                    // Compare probe (current) with gallery (stored)
+                    int result = mfs100.MatchISO(currentTemplate, storedTemplate, ref score);
+
+                    if (result != 0)
+                    {
+                        // Skip failed match attempts but don’t break the loop
+                        continue;
+                    }
+
+                    // Identify best scoring match above threshold
+                    if (score > bestScore && score >= threshold)
+                    {
+                        bestScore = score;
+                        bestMatchUser = entry.Key;
+                    }
+                }
+
+                if (bestScore >= threshold)
+                    return $"IDENTIFIED: {bestMatchUser} (Score: {bestScore})";
+                else
+                    return "NO_MATCH: No matching fingerprint found";
+            }
+            catch (Exception ex)
+            {
+                return $"ERROR: {ex.Message}";
+            }
+        }
+
+
+        static string ListEnrolledUsers()
+        {
+            if (fingerprintDatabase.Count == 0)
+                return "No users enrolled";
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("Enrolled Users:");
+            int i = 1;
+            foreach (var userId in fingerprintDatabase.Keys.OrderBy(k => k))
+            {
+                string infoPath = Path.Combine(databasePath, $"{userId}.info");
+                if (File.Exists(infoPath))
+                {
+                    var info = File.ReadAllText(infoPath);
+                    sb.AppendLine($"{i}. {userId} - {info.Split('\n')[0]}");
+                }
+                else
+                {
+                    sb.AppendLine($"{i}. {userId}");
+                }
+                i++;
+            }
+            return sb.ToString();
+        }
+
+        static string DeleteUser(string userId)
+        {
+            try
+            {
+                if (!fingerprintDatabase.ContainsKey(userId))
+                    return "ERROR: User not found";
+
+                fingerprintDatabase.Remove(userId);
+
+                // Delete associated files
+                string[] filesToDelete = {
+                    Path.Combine(databasePath, $"{userId}.iso"),
+                    Path.Combine(databasePath, $"{userId}_ansi.iso"),
+                    Path.Combine(databasePath, $"{userId}.info")
+                };
+
+                foreach (string file in filesToDelete)
+                {
+                    if (File.Exists(file))
+                        File.Delete(file);
+                }
+
+                return $"OK: User {userId} deleted";
+            }
+            catch (Exception ex)
+            {
+                return $"ERROR: {ex.Message}";
+            }
+        }
+
+static string MatchTemplates(string template1Base64, string template2Base64)
+{
+    try
+    {
+        byte[] template1 = Convert.FromBase64String(template1Base64);
+        byte[] template2 = Convert.FromBase64String(template2Base64);
+
+        int score = 0;
+
+        // probe = template1, gallery = template2
+        int result = mfs100.MatchISO(template1, template2, ref score);
+
+        if (result != 0)
+        {
+            return $"ERROR: Matching failed. Code: {result}";
+        }
+
+        int threshold = 140; // MFS100 recommended ISO threshold
+        bool isMatch = score >= threshold;
+
+        return $"Match Score: {score} - {(isMatch ? "MATCH" : "NO MATCH")}";
+    }
+    catch (Exception ex)
+    {
+        return $"ERROR: {ex.Message}";
+    }
+}
+
+        static void LoadFingerprintDatabase()
+        {
+            try
+            {
+                if (!Directory.Exists(databasePath))
+                    return;
+
+                var isoFiles = Directory.GetFiles(databasePath, "*.iso")
+                    .Where(f => !f.EndsWith("_ansi.iso"));
+
+                foreach (var file in isoFiles)
+                {
+                    string userId = Path.GetFileNameWithoutExtension(file);
+                    byte[] template = File.ReadAllBytes(file);
+
+                    if (!fingerprintDatabase.ContainsKey(userId))
+                    {
+                        fingerprintDatabase[userId] = template;
+                        Console.WriteLine($"Loaded fingerprint for: {userId}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error loading database: {ex.Message}");
+            }
+        }
+        #endregion
 
         static void OnPreview(FingerData data)
         {
@@ -200,7 +496,6 @@ namespace FingerApp
                 if (data.Quality >= requiredQuality &&
                     data.Nfiq >= 0 && data.Nfiq <= requiredNFIQ)
                 {
-                    // You could trigger auto-save here if needed
                     Console.WriteLine($"Good quality detected! Quality: {data.Quality}, NFIQ: {data.Nfiq}");
                 }
             }
@@ -259,7 +554,6 @@ namespace FingerApp
             {
                 if (!isInitialized)
                 {
-                    // Try to get basic device info even if not initialized
                     try
                     {
                         var deviceInfo = mfs100.GetDeviceInfo();
@@ -275,12 +569,10 @@ namespace FingerApp
                     return "NOT_INITIALIZED";
                 }
 
-                // Get detailed device info when initialized
                 var info = mfs100.GetDeviceInfo();
                 if (info != null)
                 {
-                    return $"CONNECTED|" + $"Model:{info.Model}|";
-                          
+                    return $"CONNECTED|Model:{info.Model}|Serial:{info.SerialNo}";
                 }
                 else
                 {
