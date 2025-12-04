@@ -15,6 +15,8 @@ namespace FingerApp
     {
         private static MFS100 mfs100 = new MFS100("");
         private static bool isInitialized = false;
+        private static bool deviceConnected = false;
+        private static bool wasInitializedBeforeDisconnect = false;
         private static FingerData lastFingerData;
         private static string savePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
@@ -44,20 +46,127 @@ namespace FingerApp
             // Initialize SQLite database
             InitializeDatabase();
 
-            mfs100.OnPreview += OnPreview;
-            mfs100.OnCaptureCompleted += OnCaptureCompleted;
+            // Initialize MFS100 event handlers
+            InitializeMFSEventHandlers();
+
+            // Check initial device status
+            CheckInitialDeviceStatus();
 
             Console.WriteLine("MFS100 IPC SERVER STARTED...");
             Console.WriteLine("Listening on Named Pipe: MFS100Pipe");
             Console.WriteLine($"Database location: {databasePath}");
 
+            // Start server loop
             Task.Run(() => ServerLoop());
 
             Console.WriteLine("Press ENTER to exit.");
             Console.ReadLine();
 
             // Cleanup
-            dbConnection?.Close();
+            Cleanup();
+        }
+
+        static void InitializeMFSEventHandlers()
+        {
+            mfs100.OnMFS100Attached += OnDeviceAttached;
+            mfs100.OnMFS100Detached += OnDeviceDetached;
+            mfs100.OnPreview += OnPreview;
+            mfs100.OnCaptureCompleted += OnCaptureCompleted;
+        }
+
+        static void OnDeviceAttached()
+        {
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] MFS100 Device Attached");
+            deviceConnected = true;
+
+            // Try to auto-initialize if previously initialized
+            if (wasInitializedBeforeDisconnect)
+            {
+                Console.WriteLine("Auto-initializing device...");
+                int ret = mfs100.Init();
+                if (ret == 0)
+                {
+                    isInitialized = true;
+                    Console.WriteLine("Device auto-initialized successfully");
+                }
+                else
+                {
+                    Console.WriteLine($"Auto-initialization failed: {mfs100.GetErrorMsg(ret)}");
+                }
+            }
+        }
+
+        static void OnDeviceDetached()
+        {
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] MFS100 Device Detached");
+            deviceConnected = false;
+
+            // Remember if device was initialized before disconnect
+            wasInitializedBeforeDisconnect = isInitialized;
+
+            // Reset initialization state
+            isInitialized = false;
+            captureEnabled = false;
+            qualityDataBuffer.Clear();
+            lastFingerData = null;
+
+            // Stop any ongoing capture
+            try
+            {
+                mfs100.StopCapture();
+            }
+            catch { }
+
+            Console.WriteLine("Device disconnected. Waiting for reconnection...");
+        }
+
+        static void CheckInitialDeviceStatus()
+        {
+            try
+            {
+                if (mfs100.IsConnected())
+                {
+                    Console.WriteLine($"Device initially connected ");
+                    deviceConnected = true;
+                }
+                else
+                {
+                    Console.WriteLine("No device initially connected");
+                    deviceConnected = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Device status check failed: {ex.Message}");
+                deviceConnected = false;
+            }
+        }
+
+        static void Cleanup()
+        {
+            try
+            {
+                // Stop capture if running
+                if (captureEnabled)
+                {
+                    mfs100.StopCapture();
+                }
+
+                // Uninitialize if initialized
+                if (isInitialized)
+                {
+                    mfs100.Uninit();
+                }
+
+                // Close database connection
+                dbConnection?.Close();
+
+                Console.WriteLine("Cleanup completed");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error during cleanup: {ex.Message}");
+            }
         }
 
         static void InitializeDatabase()
@@ -175,16 +284,23 @@ namespace FingerApp
         {
             try
             {
+                if (string.IsNullOrEmpty(cmd))
+                    return "ERROR: Empty command";
+
                 var parts = cmd.Split('|');
                 string command = parts[0];
 
                 switch (command)
                 {
                     case "INIT":
+                        if (!deviceConnected)
+                            return "ERROR: Device not connected";
+
                         int ret = mfs100.Init();
                         if (ret == 0)
                         {
                             isInitialized = true;
+                            wasInitializedBeforeDisconnect = true;
                             return "OK";
                         }
                         return "ERROR:" + mfs100.GetErrorMsg(ret);
@@ -192,11 +308,15 @@ namespace FingerApp
                     case "UNINIT":
                         mfs100.Uninit();
                         isInitialized = false;
+                        wasInitializedBeforeDisconnect = false;
                         captureEnabled = false;
                         qualityDataBuffer.Clear();
                         return "OK";
 
                     case "START":
+                        if (!deviceConnected)
+                            return "ERROR: Device not connected";
+
                         if (!isInitialized)
                             return "ERROR: Not initialized";
 
@@ -211,6 +331,9 @@ namespace FingerApp
                         return ret == 0 ? "OK" : "ERROR:" + mfs100.GetErrorMsg(ret);
 
                     case "GET_PREVIEW":
+                        if (!deviceConnected)
+                            return "ERROR: Device not connected";
+
                         if (lastFingerData == null || lastFingerData.FingerImage == null)
                             return "ERROR: No preview";
 
@@ -218,6 +341,9 @@ namespace FingerApp
                         return ConvertPreviewWithQualityInfo(lastFingerData);
 
                     case "GET_CAPTURE":
+                        if (!deviceConnected)
+                            return "ERROR: Device not connected";
+
                         if (lastFingerData == null)
                             return "ERROR: No capture";
 
@@ -234,6 +360,19 @@ namespace FingerApp
 
                     case "GET_STATUS":
                         return GetDeviceStatus();
+
+                    case "GET_DEVICE_CONNECTION_STATUS":
+                        if (deviceConnected)
+                        {
+                            if (isInitialized)
+                                return "CONNECTED_AND_INITIALIZED";
+                            else
+                                return "CONNECTED_NOT_INITIALIZED";
+                        }
+                        else
+                        {
+                            return "DISCONNECTED";
+                        }
 
                     case "GET_QUALITY_THRESHOLD":
                         return $"{requiredQuality}|{requiredNFIQ}";
@@ -627,7 +766,8 @@ namespace FingerApp
             }
         }
 
-        static string ListEnrolledUsers(){
+        static string ListEnrolledUsers()
+        {
             try
             {
                 StringBuilder sb = new StringBuilder();
@@ -661,11 +801,11 @@ namespace FingerApp
                     }
                 }
 
-                if (sb.ToString().Contains("1.")) {
-                Console.WriteLine(sb.ToString());
+                if (sb.ToString().Contains("1."))
+                {
+                    Console.WriteLine(sb.ToString());
                     return sb.ToString();
                 }
-                    
                 else
                     return "No users enrolled";
             }
@@ -937,7 +1077,6 @@ namespace FingerApp
                     StringBuilder sb = new StringBuilder();
                     sb.AppendLine($"=== Matching History for {userId} ===");
 
-
                     int i = 1;
                     using (var reader = cmd.ExecuteReader())
                     {
@@ -1070,50 +1209,73 @@ namespace FingerApp
                 lastFingerData = data;
                 Console.WriteLine($"Capture completed. Quality: {data.Quality}, NFIQ: {data.Nfiq}");
             }
+            else
+            {
+                Console.WriteLine($"Capture failed: {msg} (Error: {err})");
+            }
         }
 
         static string ConvertPreviewWithQualityInfo(FingerData data)
         {
-            using (var ms = new MemoryStream())
+            try
             {
-                data.FingerImage.Save(ms, ImageFormat.Bmp);
-                string base64Image = Convert.ToBase64String(ms.ToArray());
+                using (var ms = new MemoryStream())
+                {
+                    data.FingerImage.Save(ms, ImageFormat.Bmp);
+                    string base64Image = Convert.ToBase64String(ms.ToArray());
 
-                // Return image + quality info
-                return $"{base64Image}|{data.Quality}|{data.Nfiq}";
+                    // Return image + quality info
+                    return $"{base64Image}|{data.Quality}|{data.Nfiq}";
+                }
+            }
+            catch (Exception ex)
+            {
+                return $"ERROR: Failed to convert preview - {ex.Message}";
             }
         }
 
         static string SaveCapturedFiles(FingerData data)
         {
-            string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-
-            string isoPath = Path.Combine(savePath, "ISO_" + ts + ".iso");
-            string ansiPath = Path.Combine(savePath, "ANSI_" + ts + ".ansi");
-            string wsqPath = Path.Combine(savePath, "WSQ_" + ts + ".wsq");
-            string imgPath = Path.Combine(savePath, "IMG_" + ts + ".bmp");
-            string qualityInfoPath = Path.Combine(savePath, "QUALITY_" + ts + ".txt");
-
-            File.WriteAllBytes(isoPath, data.ISOTemplate);
-            File.WriteAllBytes(ansiPath, data.ANSITemplate);
-            File.WriteAllBytes(wsqPath, data.WSQImage);
-
-            using (var bmp = data.FingerImage)
+            try
             {
-                bmp.Save(imgPath, ImageFormat.Bmp);
+                string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+
+                string isoPath = Path.Combine(savePath, "ISO_" + ts + ".iso");
+                string ansiPath = Path.Combine(savePath, "ANSI_" + ts + ".ansi");
+                string wsqPath = Path.Combine(savePath, "WSQ_" + ts + ".wsq");
+                string imgPath = Path.Combine(savePath, "IMG_" + ts + ".bmp");
+                string qualityInfoPath = Path.Combine(savePath, "QUALITY_" + ts + ".txt");
+
+                File.WriteAllBytes(isoPath, data.ISOTemplate);
+                File.WriteAllBytes(ansiPath, data.ANSITemplate);
+                File.WriteAllBytes(wsqPath, data.WSQImage);
+
+                using (var bmp = data.FingerImage)
+                {
+                    bmp.Save(imgPath, ImageFormat.Bmp);
+                }
+
+                // Save quality info
+                File.WriteAllText(qualityInfoPath,
+                    $"Quality: {data.Quality}\nNFIQ: {data.Nfiq}\nDateTime: {DateTime.Now}\n");
+
+                return $"{isoPath}|{ansiPath}|{wsqPath}|{imgPath}|Quality:{data.Quality}|NFIQ:{data.Nfiq}";
             }
-
-            // Save quality info
-            File.WriteAllText(qualityInfoPath,
-                $"Quality: {data.Quality}\nNFIQ: {data.Nfiq}\nDateTime: {DateTime.Now}\n");
-
-            return $"{isoPath}|{ansiPath}|{wsqPath}|{imgPath}|Quality:{data.Quality}|NFIQ:{data.Nfiq}";
+            catch (Exception ex)
+            {
+                return $"ERROR: Failed to save files - {ex.Message}";
+            }
         }
 
         static string GetDeviceStatus()
         {
             try
             {
+                if (!deviceConnected)
+                {
+                    return "DEVICE_DISCONNECTED|No MFS100 device found";
+                }
+
                 if (!isInitialized)
                 {
                     try
@@ -1121,24 +1283,24 @@ namespace FingerApp
                         var deviceInfo = mfs100.GetDeviceInfo();
                         if (deviceInfo != null && !string.IsNullOrEmpty(deviceInfo.SerialNo))
                         {
-                            return $"NOT_INITIALIZED|Serial:{deviceInfo.SerialNo}|Model:{deviceInfo.Model}";
+                            return $"DEVICE_CONNECTED|NOT_INITIALIZED|Model:{deviceInfo.Model}|Serial:{deviceInfo.SerialNo}";
                         }
                     }
                     catch
                     {
-                        // If we can't get device info, it's probably not connected
+                        return "DEVICE_CONNECTED|ERROR_GETTING_INFO";
                     }
-                    return "NOT_INITIALIZED";
+                    return "DEVICE_CONNECTED|NOT_INITIALIZED";
                 }
 
                 var info = mfs100.GetDeviceInfo();
                 if (info != null)
                 {
-                    return $"CONNECTED|Model:{info.Model}|Serial:{info.SerialNo}";
+                    return $"DEVICE_CONNECTED|INITIALIZED|Model:{info.Model}|Serial:{info.SerialNo}";
                 }
                 else
                 {
-                    return "ERROR: Unable to get device information";
+                    return "DEVICE_CONNECTED|ERROR_GETTING_INFO";
                 }
             }
             catch (Exception ex)
